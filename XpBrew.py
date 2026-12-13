@@ -1,7 +1,7 @@
 ### Shakunthala Natarajan ###
 ### bug reports: s64snata@uni-bonn.de ###
 
-__version__= "0.5.1" # latest version
+__version__= "0.6.0" # latest version
 __usage__="""
 			python3 XpBrew.py
 			--input_config <Full path to tab separated config file specifying the reference name, full path to CDS file, and full path to GFF file>
@@ -37,19 +37,33 @@ __usage__="""
 			--attempts <Number of attempts at prefetching and accession from SRA> default is just 1 attempt
 			--wait <Base wait time for sleep in case of network delays for prefetch; Increases exponentially with a base of 2 for each reattempt> default is 20 seconds
 			--remove_isoforms <Optional step to remove isoforms>< yes or no> default is yes
-			--merge_tpms <Full path to config file containing the full paths to the filtered_tpm, and/or repr_filtered_tpms to be merged>
-						 <If multiple references are present, provide the full path to a folder containing the config files per reference>
-						 <Every config file must end with an extension .merge_config>
-						 <Sample config file name: tair10.merge_config>
-						 <First column will have paths to filtered_tpm files one per line; Second column will have paths to filtered_repr_tpm files one per line>
-			--only_merge' <Inserting this flag triggers only tpm and repr tpm file merging and not the entire expression analysis run>
+			--merge_tpms <Full path to a .merge_config file listing filtered expression files from earlier XpBrew runs to be merged with the results of this run>
+						 <If multiple references are present, provide the full path to a folder containing one .merge_config file per reference>
+						 <Every config file must end with the extension .merge_config; the file name without the extension must match the reference name in the input config file>
+						 <Sample config file name: TAIR10.merge_config>
+						 <Tab separated, one earlier run per line, up to 4 columns in this order:>
+							1. Full path to the filtered TPM file (sample.tpms.tsv)
+							2. Full path to the filtered representative TPM file (sample.repr.tpms.tsv)
+							3. Full path to the filtered counts file (sample.counts.tsv)
+							4. Full path to the filtered representative counts file (sample.repr.counts.tsv)
+						 <Use NA or leave a field empty for a file type that should not be merged>
+						 <Empty lines and lines starting with # are ignored>
+						 <repr files are merged only if --remove_isoforms is yes>
+							If column 3 is used, every line with a file in column 1 must also have a file in column 3 and vice versa, and both files must have
+							the same sample columns in the same order; the same applies to columns 2 and 4.
+							If this is not the case, the counts merge is skipped and the reason is logged; the TPM merge still runs.
+							A merged counts file is kept only if it has exactly the same samples and genes as the merged TPM file of the same run;
+							otherwise it is removed and the reason is logged.
+							<Merged files are written to the reference folder in Results as YYYY_MM_DD_sample_merged.tpms.tsv, YYYY_MM_DD_sample_merged.repr.tpms.tsv,
+							YYYY_MM_DD_sample_merged.counts.tsv and YYYY_MM_DD_sample_merged.repr.counts.tsv>
+			--only_merge <Inserting this flag triggers only the merging of TPM, representative TPM, counts and representative counts files and not the entire expression analysis run>
 							But the standalone merge can work out only if the output folder specified already has a set of output files from a previous
 							XpBrew run;
 							The difference between --merge_tpms and --only_merge is that the former can carry out accession fetching and expression analysis run and do the merging
 							of the config specified files with the results produced in that run. Whereas with --only_merge the fetching of accessions and expression
-							analysis steps are skipped, the script checks if the output files sample_unfiltered.tpms.tsv, sample_unfiltered.repr.tpms.tsv, sample.tpms.tsv
-							sample.repr.tpms.tsv, sample.pep.fasta, sample.repr.pep.fasta, sample.repr.cds.fasta are already present in the putput folder specified and if so, 
-							activates the merge of all of them.
+							analysis steps are skipped, and the files sample_unfiltered.tpms.tsv, sample_unfiltered.counts.tsv, sample.tpms.tsv, sample.counts.tsv,
+							sample.repr.tpms.tsv, sample.repr.counts.tsv, sample.pep.fasta, sample.repr.pep.fasta and sample.repr.cds.fasta in the output folder
+							specified are used for the merge.
 			--min <Minimum percentage expression of top 100 genes>
 			--max <Maximum percentage expression of top 100 genes>
 			--black <SRA IDs to be removed or blacklisted in a TXT file with one SRA accession ID per line>
@@ -65,6 +79,11 @@ __usage__="""
 			--fasterq-dump <Full path to the fasterq-dump executable>
 			--out <Full path to output directory>
 			--clean_up <Clean up the TMP folder after a successful run> default is yes
+			--analyse_performance <yes or no; write runtime, peak memory, input CDS and SRA statistics to sample.performance.json in the output folder> default is no
+							Only written for complete runs started in a new output folder; not for interrupted or resumed runs or --only_merge
+			--performance_granularity <coarse or fine> default is coarse
+							coarse: runtime, peak memory, number of sequences and file size of the input CDS, total size of the processed read files
+							fine: coarse + number of reads processed by kallisto per reference
 			"""
 
 ### --- start imports --- ###
@@ -78,6 +97,7 @@ import logging
 import shutil
 import pandas as pd
 import json
+import resource
 from functools import reduce
 from pathlib import Path
 from collections import Counter, OrderedDict
@@ -90,7 +110,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed, TimeoutError
 try:
 	from pyfiglet import Figlet
 	f = Figlet(font='doom',width=200)
-	print(f.renderText('XpBrew v0.5.1'))
+	print(f.renderText('XpBrew v0.6.0'))
 except ImportError:
 	pass
 
@@ -106,6 +126,8 @@ except ImportError:
 
 kallisto_queue = Queue()
 barrier = None
+#running total of the size of fetched read files; only updated by the single fasterq-dump/kallisto worker thread
+performance_stats = {'sra_total_bytes': 0}
 
 #global definition of dictionary with problematic characters for dendropy processing, busco processing and their respective placeholders
 replacements = {
@@ -876,7 +898,7 @@ def keep_primary_transcript_exp(repr_ids, repr_tpm_file, primary_transcript_cds_
 	retained_order = [t for t in original_transcript_order if t in df_total.index]
 	df_total = df_total.loc[retained_order].reset_index()
 
-	if '.tpm' in exp_file:
+	if '.tpm' in exp_file or '.counts' in exp_file:
 		df_total.to_csv(repr_tpm_file, sep="\t", index=False)
 
 	return repr_tpm_file
@@ -950,6 +972,186 @@ def merge_expression_tsvs(base_file, additional_files,logger,RICH_AVAILABLE):
 	merged = reduce(lambda left, right: left.join(right, how='inner'), deduplicated_dfs)
 	merged = merged.copy()#to avoid fragmented dataframe warning
 	return merged.reset_index()
+
+#function to parse a .merge_config file; columns: tpm, repr_tpm, counts, repr_counts (NA or empty = not provided)
+def parse_merge_config(config_path):
+	keys = ['tpm', 'repr_tpm', 'counts', 'repr_counts']
+	cols = {key: [] for key in keys}
+	rows = []   # one dict per line, keeps the row pairing for the safeguard checks
+	with open(config_path, 'r') as f:
+		for line in f:
+			if not line.strip() or line.startswith('#'):
+				continue
+			parts = line.rstrip('\r\n').split('\t')
+			row = {key: None for key in keys}
+			for key, val in zip(keys, parts):
+				val = val.strip()
+				if val and val.upper() != 'NA':
+					cols[key].append(val)
+					row[key] = val
+			rows.append(row)
+	return cols, rows
+
+#function to merge an expression file produced in the current run with user supplied files of the same type
+def merge_with_current_run(label, ref, current_file, files_to_merge, out_file, logger, RICH_AVAILABLE):
+	def report(msg, level='info'):
+		getattr(logger, level)(msg)
+		if RICH_AVAILABLE:
+			sys.stdout.write(msg + '\n')
+			sys.stdout.flush()
+
+	if not files_to_merge:
+		return None
+	missing = [f for f in files_to_merge if not os.path.isfile(f)]
+	if missing:
+		report(f"{ref}: {label} file(s) listed for merge not found: {missing}. Skipping {label} merge.", 'error')
+		return None
+	report(f"Starting to merge {label} file(s) of {ref}")
+	try:
+		if os.path.exists(current_file):
+			merged_df = merge_expression_tsvs(current_file, files_to_merge, logger, RICH_AVAILABLE)
+		elif len(files_to_merge) > 1:
+			report(f"{ref}: No valid {label} file produced in this run. Merging only the user supplied {label} files.", 'warning')
+			merged_df = merge_expression_tsvs(files_to_merge[0], files_to_merge[1:], logger, RICH_AVAILABLE)
+		else:
+			report(f"{ref}: No valid {label} file produced in this run for merge.", 'error')
+			return None
+	except ValueError as e:
+		report(f"Aborting {label} merge for {ref}:\n{e}", 'error')
+		return None
+	merged_df.to_csv(out_file, sep='\t', index=False)
+	report(f"{ref}: {label} merge successful: {merged_df.shape[0]} genes x {merged_df.shape[1] - 1} samples")
+	return merged_df
+
+#function to log a message and also print it to the console if rich is in use
+def log_and_print(logger, msg, level='info'):
+	getattr(logger, level)(msg)
+	if RICH_AVAILABLE:
+		sys.stdout.write(msg + '\n')
+		sys.stdout.flush()
+
+#function to read only the sample names from the header of an expression file
+def read_sample_header(path):
+	return pd.read_csv(path, sep='\t', nrows=0).columns[1:].tolist()
+
+#safeguard checks 1 and 2: TPM and counts files must be paired row by row and have identical samples
+def validate_merge_pairs(ref, rows, current_files, logger):
+	"""current_files: {'tpm', 'counts', 'repr_tpm', 'repr_counts'} -> paths of the filtered files of this run
+	   returns {'counts': bool, 'repr_counts': bool}; False means that counts merge is skipped"""
+	pair_ok = {}
+	for a, b in [('tpm', 'counts'), ('repr_tpm', 'repr_counts')]:
+		a_used = any(row[a] for row in rows)
+		b_used = any(row[b] for row in rows)
+		if not (a_used and b_used):   # nothing to pair, e.g. only TPM files listed
+			pair_ok[b] = True
+			continue
+		errors = []
+		for i, row in enumerate(rows, start=1):
+			# check 1a: both or neither in every row
+			if bool(row[a]) != bool(row[b]):
+				errors.append(f"row {i}: {a} and {b} must both be given or both be NA")
+			# check 1b: paired files must have the same samples in the same order (header only, fast)
+			elif row[a] and os.path.isfile(row[a]) and os.path.isfile(row[b]):
+				samples_a, samples_b = read_sample_header(row[a]), read_sample_header(row[b])
+				if samples_a != samples_b:
+					only_a = set(samples_a) - set(samples_b)
+					only_b = set(samples_b) - set(samples_a)
+					detail = (f"only in {a}: {sorted(only_a)}; only in {b}: {sorted(only_b)}"
+							  if (only_a or only_b) else "same samples, different order")
+					errors.append(f"row {i}: sample columns differ between {row[a]} and {row[b]} ({detail})")
+		# check 2: this run must have produced both files or neither
+		if os.path.exists(current_files[a]) != os.path.exists(current_files[b]):
+			errors.append(f"this run produced only one of {os.path.basename(current_files[a])} / {os.path.basename(current_files[b])}")
+		if errors:
+			log_and_print(logger, f"{ref}: {b} merge skipped, {b} files are not paired with {a} files:\n  " + "\n  ".join(errors), 'error')
+		pair_ok[b] = not errors
+	return pair_ok
+
+#safeguard check 3: a merged counts file is kept only if it matches the merged TPM file of this run
+def enforce_merged_pair(ref, label_a, df_a, label_b, df_b, file_b, logger):
+	if not os.path.exists(file_b):
+		return True
+	reason = None
+	if df_a is None:
+		reason = f"no merged {label_a} file was produced in this run"
+	elif df_b is None:
+		reason = f"the {label_b} merge was skipped or failed in this run, so this file is from an earlier run"
+	elif list(df_a.columns) != list(df_b.columns):
+		only_a = set(df_a.columns) - set(df_b.columns)
+		only_b = set(df_b.columns) - set(df_a.columns)
+		reason = (f"sample columns differ (only in {label_a}: {sorted(only_a)}; only in {label_b}: {sorted(only_b)})"
+				  if (only_a or only_b) else "same samples, different column order")
+	elif df_a['gene'].tolist() != df_b['gene'].tolist():
+		reason = "genes or gene order differ"
+	if reason:
+		os.remove(file_b)
+		log_and_print(logger, f"{ref}: merged {label_b} file removed because it does not match the merged {label_a} file: {reason}", 'error')
+		return False
+	return True
+
+#functions for the optional performance analysis
+def get_folder_size(path):
+	total = 0
+	for root, dirs, files in os.walk(path):
+		for name in files:
+			try:
+				total += os.path.getsize(os.path.join(root, name))
+			except OSError:
+				pass
+	return total
+
+def count_fasta_sequences(fasta_file):
+	opener = gzip.open if fasta_file.lower().endswith('.gz') else open
+	with opener(fasta_file, 'rt') as f:
+		return sum(1 for line in f if line.startswith('>'))
+
+def sum_kallisto_reads(ref_tmp_folder):
+	"""sum of n_processed over all kallisto run_info.json files of one reference"""
+	total = 0
+	for run_info in glob.glob(os.path.join(ref_tmp_folder, '*', 'run_info.json')):
+		try:
+			with open(run_info, 'r') as f:
+				total += int(json.load(f).get('n_processed', 0))
+		except (OSError, ValueError):
+			pass
+	return total
+
+def write_performance_file(out_file, start_time, granularity, settings, sra_accessions, failed_accessions_file,
+						   multi_ref_dic, orgname, results_out_folder, results_tmp_folder, logger):
+	try:
+		python_peak_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024      # Linux reports KB
+		child_peak_mb = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024
+		failed = set()
+		if os.path.exists(failed_accessions_file):
+			with open(failed_accessions_file, 'r') as f:
+				failed = {line.strip() for line in f if line.strip()}
+		perf = {"XpBrew_version": __version__,
+				"date": time.strftime("%Y-%m-%d %H:%M:%S"),
+				"performance_granularity": granularity}
+		perf.update(settings)
+		perf.update({"runtime_h": round((time.time() - start_time) / 3600, 3),
+					 "peak_memory_python_mb": round(python_peak_mb, 1),
+					 "peak_memory_largest_child_process_mb": round(child_peak_mb, 1),
+					 "samples_requested": len(sra_accessions),
+					 "samples_failed": len(failed),
+					 "sra_total_size_gb": round(performance_stats['sra_total_bytes'] / 1024 ** 3, 3),
+					 "references": {}})
+		for ref, cds_file in multi_ref_dic.items():
+			ref_out = os.path.join(results_out_folder, ref)
+			unfiltered_tpm = os.path.join(ref_out, 'Kallisto_run_final', f'{orgname}_unfiltered.tpms.tsv')
+			filtered_tpm = os.path.join(ref_out, f'{orgname}.tpms.tsv')
+			ref_perf = {"cds_sequences": count_fasta_sequences(cds_file),
+						"cds_file_size_mb": round(os.path.getsize(cds_file) / 1024 ** 2, 2),
+						"samples_quantified": len(read_sample_header(unfiltered_tpm)) if os.path.exists(unfiltered_tpm) else 0,
+						"samples_passing_qc": len(read_sample_header(filtered_tpm)) if os.path.exists(filtered_tpm) else 0}
+			if granularity == 'fine':
+				ref_perf["reads_processed_million"] = round(sum_kallisto_reads(os.path.join(results_tmp_folder, ref)) / 1e6, 3)
+			perf["references"][ref] = ref_perf
+		with open(out_file, 'w') as jf:
+			json.dump(perf, jf, indent=4)
+		log_and_print(logger, f"Performance file written: {out_file}")
+	except Exception as e:
+		log_and_print(logger, f"Performance file could not be written: {e}", 'warning')
 
 #function for removing alternate transcripts from the peptide FASTA file
 def isoform_clean(gff3_input_file, cds_dict, no_trans_cds, child_attribute, child_parent_linker,logger,RICH_AVAILABLE):
@@ -1208,6 +1410,7 @@ def fasterqdump_kallisto_worker(fasterqpigz_completed_accessions, kallisto_compl
 				# --- run jobs --- #
 				job_executer(accession, logger, jobs_to_run, kallisto, cores, kallisto_completed_accessions_file,failed_accessions_file,subprocess_log)
 		#remove the accession SRA folder after kallisto is completed for that accession
+		performance_stats['sra_total_bytes'] += get_folder_size(acc_dir)
 		shutil.rmtree(acc_dir)
 		kallisto_queue.task_done()
 
@@ -1315,6 +1518,7 @@ def parallel_prefetch(prefetch_completed_accessions, accession, attempts,sradir,
 						os.fsync(out.fileno())
 
 def main(arguments):
+	start_time = time.time()
 
 	if '--fetch' in arguments:#kingfisher or sratoolkit; default is sratoolkit
 		fetch = arguments[arguments.index('--fetch')+1]
@@ -1497,11 +1701,24 @@ def main(arguments):
 		outdir += "/"
 	if not os.path.exists(outdir):
 		os.makedirs(outdir)
+	fresh_run = not os.path.exists(os.path.join(outdir, 'Results'))#performance ana;ysis activated only for fresh runs
 
 	if '--clean_up' in arguments:
 		clean_up = arguments[arguments.index('--clean_up')+1]
 	else:
 		clean_up = 'yes'
+
+	if '--analyse_performance' in arguments:#flag to activate performance analysis of a fresh XpBrew run
+		analyse_performance = arguments[arguments.index('--analyse_performance')+1]
+	else:
+		analyse_performance = 'no'
+	if '--performance_granularity' in arguments:#flag to optionally include reads mapped by kallisto in the performance analysis
+		performance_granularity = arguments[arguments.index('--performance_granularity')+1]
+	else:
+		performance_granularity = 'coarse'
+	if analyse_performance not in ('yes', 'no') or performance_granularity not in ('coarse', 'fine'):
+		print('--analyse_performance must be yes or no and --performance_granularity must be coarse or fine. Exiting...')
+		sys.exit(__usage__)
 
 	logfile = os.path.join(outdir, 'XpBrew.log')
 	subprocess_log = open(logfile, 'a')
@@ -1573,45 +1790,31 @@ def main(arguments):
 
 	ref_dic_tpm = {}
 	ref_dic_repr_tpm = {}
+	ref_dic_counts = {}
+	ref_dic_repr_counts = {}
+	ref_dic_merge_rows = {}
 	if '--merge_tpms' in arguments:#full path to config file containing the full paths to the filtered_tpm, and/or repr_filtered_tpms to be merged; first column will have paths to filtered_tpm files one per line; second column will have paths to filtered_repr_tpm files one per line
-		tpm_config = arguments[arguments.index('--merge_tpms')+1]
+		tpm_config = arguments[arguments.index('--merge_tpms') + 1]
 		if os.path.isfile(tpm_config):
-			ref = Path(tpm_config).stem
 			if not tpm_config.endswith('.merge_config'):
-				raise ValueError (f"{tpm_config} is not a .merge_config file")
-			merge_filtered_tpm = []
-			merge_filtered_repr_tpm = []
-			with open (tpm_config, 'r') as f:
-				line = f.readline()
-				while line:
-					parts = line.strip().split('\t')
-					merge_filtered_tpm.append(parts[0])
-					if len(parts)>1:
-						merge_filtered_repr_tpm.append(parts[1])
-					line=f.readline()
-			ref_dic_tpm[ref] = merge_filtered_tpm
-			ref_dic_repr_tpm[ref] = merge_filtered_repr_tpm
+				raise ValueError(f"{tpm_config} is not a .merge_config file")
+			config_files = [tpm_config]
 		elif os.path.isdir(tpm_config):
-			for fname in os.listdir(tpm_config):
-				if not fname.endswith('.merge_config'):
-					continue
-				fpath = os.path.join(tpm_config, fname)
-				ref = Path(fname).stem
-				merge_filtered_tpm = []
-				merge_filtered_repr_tpm = []
-				with open(fpath, 'r') as f:
-					line = f.readline()
-					while line:
-						parts = line.strip().split('\t')
-						merge_filtered_tpm.append(parts[0])
-						if len(parts) > 1:
-							merge_filtered_repr_tpm.append(parts[1])
-						line = f.readline()
-				ref_dic_tpm[ref] = merge_filtered_tpm
-				ref_dic_repr_tpm[ref] = merge_filtered_repr_tpm
+			config_files = [os.path.join(tpm_config, fname) for fname in os.listdir(tpm_config) if
+			                fname.endswith('.merge_config')]
+		else:
+			print(f'Merge config {tpm_config} not found. Exiting...')
+			sys.exit(__usage__)
+		for config_file in config_files:
+			ref = Path(config_file).stem
+			cols, rows = parse_merge_config(config_file)
+			ref_dic_tpm[ref] = cols['tpm']
+			ref_dic_repr_tpm[ref] = cols['repr_tpm']
+			ref_dic_counts[ref] = cols['counts']
+			ref_dic_repr_counts[ref] = cols['repr_counts']
+			ref_dic_merge_rows[ref] = rows
 
-
-	logger.info("Welcome to XpBrew v0.5.1!")
+	logger.info("Welcome to XpBrew v0.6.0!")
 
 	results_out_folder = os.path.join(outdir, 'Results')
 	if not os.path.exists(results_out_folder):
@@ -2043,18 +2246,44 @@ def main(arguments):
 			ax.set_ylabel("Number of analyzed samples")
 
 			fig.savefig(fig_file)
-			if remove_isoforms == 'no':
-				logger.info(f'XpBrew pipeline completed successfully for {ref}!!!')
+		# --- code block to produce filtered counts file --- #
+		# keeps only the samples that passed TPM-based QC, in the same column order as the filtered TPM file
+		filtered_counts_file = os.path.join(folder, f"{orgname}.counts.tsv")
+		if os.path.exists(filtered_tpm_file) and not os.path.exists(filtered_counts_file):
+			logger.info(f"Filtering the counts file of {ref}")
+			if RICH_AVAILABLE:
+				sys.stdout.write(f'Filtering the counts file of {ref}\n')
+				sys.stdout.flush()
+			valid_cols = pd.read_csv(filtered_tpm_file, sep='\t', nrows=0).columns[
+				1:].tolist()  # header only; drop 'gene'
+			counts_df = pd.read_csv(countsfile, sep='\t', index_col='gene')
+			missing_cols = [c for c in valid_cols if c not in counts_df.columns]
+			if missing_cols:
+				logger.error(
+					f"{ref}: samples in filtered TPM file missing from unfiltered counts file: {missing_cols}. Filtered counts file not written.")
 				if RICH_AVAILABLE:
-					sys.stdout.write(f'XpBrew pipeline completed successfully for {ref}!!!\n')
+					sys.stdout.write(f"{ref}: samples in filtered TPM file missing from unfiltered counts file: {missing_cols}. Filtered counts file not written.\n")
 					sys.stdout.flush()
+			else:
+				counts_df[valid_cols].to_csv(filtered_counts_file, sep='\t')
+				logger.info(f"Filtered counts file written for {ref}: {counts_df.shape[0]} genes x {len(valid_cols)} samples")
+				if RICH_AVAILABLE:
+					sys.stdout.write(f"Filtered counts file written for {ref}: {counts_df.shape[0]} genes x {len(valid_cols)} samples")
+					sys.stdout.flush()
+
+		if remove_isoforms == 'no':
+			logger.info(f'XpBrew pipeline completed successfully for {ref}!!!')
+			if RICH_AVAILABLE:
+				sys.stdout.write(f'XpBrew pipeline completed successfully for {ref}!!!\n')
+				sys.stdout.flush()
 
 		#optional removal of isoforms
 		isoform_reduced_cds_file = os.path.join(folder, f"{orgname}.repr.cds.fasta")
 		repr_output_spec = os.path.join(folder, f'{orgname}.repr.pep.fasta')
 		repr_tpm_file = os.path.join(folder, f'{orgname}.repr.tpms.tsv')
+		repr_counts_file = os.path.join(folder, f'{orgname}.repr.counts.tsv')
 		if remove_isoforms == 'yes':
-			if os.path.exists(isoform_reduced_cds_file) and os.path.exists(repr_output_spec) and os.path.exists(repr_tpm_file):
+			if os.path.exists(isoform_reduced_cds_file) and os.path.exists(repr_output_spec) and os.path.exists(repr_tpm_file) and os.path.exists(repr_counts_file):
 				pass
 			else:
 				logger.info("Removing alternative isoforms")
@@ -2101,9 +2330,14 @@ def main(arguments):
 						os.makedirs(os.path.dirname(pep_file), exist_ok=True)
 						isoform_reduced_pep_seq_file = translate_file(logger, in_file, pep_file, genetic_code, internal_stop_to_x=internal_stop_to_x)
 
-					# code block to produce TPM file without alternative isoforms
+					# code block to produce TPM and counts files without alternative isoforms
 					if os.path.exists(filtered_tpm_file):
-						repr_tpm_filtered = keep_primary_transcript_exp(repr_ids, repr_tpm_file,isoform_reduced_cds_file, filtered_tpm_file)
+						repr_tpm_filtered = keep_primary_transcript_exp(repr_ids, repr_tpm_file, isoform_reduced_cds_file, filtered_tpm_file)
+						if os.path.exists(filtered_counts_file):   # NEW
+							keep_primary_transcript_exp(repr_ids, repr_counts_file, isoform_reduced_cds_file, filtered_counts_file)
+							logger.info(f"Representative (alternative transcripts-free) counts file written for {ref}")
+						else:
+							logger.warning(f"{ref}: filtered counts file not found; representative counts file not written")
 						logger.info(f'XpBrew pipeline completed successfully for {ref}. BUSCO runs will start for the isoform removed PEP file(s) if QC is activated!!!')
 						if RICH_AVAILABLE:
 							sys.stdout.write(f"XpBrew pipeline completed successfully for {ref}. BUSCO runs will start for the isoform removed PEP file(s) if QC is activated!!!\n")
@@ -2133,60 +2367,38 @@ def main(arguments):
 						logger.info(f"BUSCO QC of isoform-reduced PEP file completed for {ref}.")
 
 
-		# code block to merge filtered TPM file produced in this run with already existing filtered TPM files
+		# code block to merge filtered expression files produced in this run with already existing filtered files
 		try:
 			timestr = time.strftime("%Y_%m_%d")
 			merged_filtered_tpm_file = os.path.join(folder, f'{timestr}_{orgname}_merged.tpms.tsv')
 			merged_filtered_repr_tpm_file = os.path.join(folder, f'{timestr}_{orgname}_merged.repr.tpms.tsv')
+			merged_filtered_counts_file = os.path.join(folder, f'{timestr}_{orgname}_merged.counts.tsv')
+			merged_filtered_repr_counts_file = os.path.join(folder, f'{timestr}_{orgname}_merged.repr.counts.tsv')
 		except ModuleNotFoundError:
 			merged_filtered_tpm_file = os.path.join(folder, f'{orgname}_merged.tpms.tsv')
 			merged_filtered_repr_tpm_file = os.path.join(folder, f'{orgname}_merged.repr.tpms.tsv')
+			merged_filtered_counts_file = os.path.join(folder, f'{orgname}_merged.counts.tsv')
+			merged_filtered_repr_counts_file = os.path.join(folder, f'{orgname}_merged.repr.counts.tsv')
 
+		# reset per reference so results of the previous reference are not carried over
+		merged_tpm_df = merged_repr_tpm_df = merged_counts_df = merged_repr_counts_df = None
+
+		# safeguard checks 1 and 2: decide whether the counts merges may run
+		pair_ok = {'counts': True, 'repr_counts': True}
+		if ref in ref_dic_merge_rows:
+			pair_ok = validate_merge_pairs(ref, ref_dic_merge_rows[ref],{'tpm': filtered_tpm_file, 'counts': filtered_counts_file,'repr_tpm': repr_tpm_file, 'repr_counts': repr_counts_file}, logger)
+
+		# counts merges
+		if ref in ref_dic_counts and pair_ok['counts']:
+			merged_counts_df = merge_with_current_run('counts', ref, filtered_counts_file, ref_dic_counts[ref],merged_filtered_counts_file, logger, RICH_AVAILABLE)
+		if ref in ref_dic_repr_counts and remove_isoforms == 'yes' and pair_ok['repr_counts']:
+			merged_repr_counts_df = merge_with_current_run('representative counts', ref, repr_counts_file, ref_dic_repr_counts[ref],merged_filtered_repr_counts_file, logger, RICH_AVAILABLE)
+
+		# TPM merge
 		if ref in ref_dic_tpm:
-			merge_filtered_tpm = ref_dic_tpm[ref]
-			logger.info(f"Starting to merge TPM file(s)")
-			if RICH_AVAILABLE:
-				sys.stdout.write(f"Starting to merge TPM file(s)\n")
-				sys.stdout.flush()
-			try:
-				if os.path.exists(filtered_tpm_file):
-					merged_df = merge_expression_tsvs(filtered_tpm_file, merge_filtered_tpm,logger,RICH_AVAILABLE)
-					merged_df.to_csv(merged_filtered_tpm_file, sep='\t', index=False)
-					sra_samples = str((merged_df.shape[1]) - 1)
-					logger.info(f"Merge of currently produced TPM file and user supplied TPM file(s) successful: {merged_df.shape[0]} genes x {merged_df.shape[1]} samples")
-					if RICH_AVAILABLE:
-						sys.stdout.write(f"Merge of currently produced TPM file and user supplied TPM file successful: {merged_df.shape[0]} genes x {merged_df.shape[1]} samples\n")
-						sys.stdout.flush()
-				else:
-					if len(merge_filtered_tpm) > 1:
-						merged_df = merge_expression_tsvs(merge_filtered_tpm[0],merge_filtered_tpm[1:],logger,RICH_AVAILABLE)
-						merged_df.to_csv(merged_filtered_tpm_file, sep='\t', index=False)
-						sra_samples = str((merged_df.shape[1]) - 1)
-						logger.warning(f"{ref}: No valid expression file produced in this run for merge. Merged the other expression files input for merge.")
-						if RICH_AVAILABLE:
-							sys.stdout.write(f"{ref}: No valid expression file produced in this run for merge. Merged the other expression files input for merge.\n")
-							sys.stdout.flush()
-						logger.info(f"{ref}: Merge of user supplied TPM file(s) successful: {merged_df.shape[0]} genes x {merged_df.shape[1]} samples")
-						if RICH_AVAILABLE:
-							sys.stdout.write(f"{ref}: Merge of user supplied TPM file(s) successful: {merged_df.shape[0]} genes x {merged_df.shape[1]} samples\n")
-							sys.stdout.flush()
-					else:
-						logger.error(f"{ref}: No valid expression file produced in this run for merge.")
-						if RICH_AVAILABLE:
-							sys.stdout.write(f"{ref}: No valid expression file produced in this run for merge.\n")
-							sys.stdout.flush()
-				if ref in ref_dic_repr_tpm and remove_isoforms == 'yes':
-					pass
-				else:
-					logger.info(f'XpBrew pipeline completed successfully for {ref}!!!')
-					if RICH_AVAILABLE:
-						sys.stdout.write(f"XpBrew pipeline completed successfully for {ref}!!!\n")
-						sys.stdout.flush()
-			except ValueError as e:
-				logger.error(f"Aborting merge for {ref}:\n{e}")
-				if RICH_AVAILABLE:
-					sys.stdout.write(f"Aborting merge for {ref}:\n{e}")
-					sys.stdout.flush()
+			merged_tpm_df = merge_with_current_run('TPM', ref, filtered_tpm_file, ref_dic_tpm[ref], merged_filtered_tpm_file, logger, RICH_AVAILABLE)
+			if merged_tpm_df is not None:
+				sra_samples = str(merged_tpm_df.shape[1] - 1)
 		# creating metadata json file
 		if sra_samples is None and os.path.exists(filtered_tpm_file):
 			sra_samples = str(pd.read_csv(filtered_tpm_file, sep='\t', nrows=0).shape[1] - 1)
@@ -2216,46 +2428,27 @@ def main(arguments):
 						"Responsible_person": multi_ref_metadata_dic[ref]["User"]}
 		with open(json_file, 'w') as jf:
 			json.dump(metadata_dic, jf, indent=4)
+		# merge representative TPM file produced in this run with user supplied repr TPM files
 		if ref in ref_dic_repr_tpm and remove_isoforms == 'yes':
-			merge_filtered_repr_tpm = ref_dic_repr_tpm[ref]
-			logger.info(f"Starting to merge representative TPM file(s)")
+			merged_repr_tpm_df = merge_with_current_run('representative TPM', ref, repr_tpm_file, ref_dic_repr_tpm[ref],merged_filtered_repr_tpm_file, logger, RICH_AVAILABLE)
+		#safeguard check: keep a merged counts file only if it matches its merged TPM file
+		enforce_merged_pair(ref, 'TPM', merged_tpm_df, 'counts', merged_counts_df,merged_filtered_counts_file, logger)
+		enforce_merged_pair(ref, 'representative TPM', merged_repr_tpm_df, 'representative counts',merged_repr_counts_df,merged_filtered_repr_counts_file, logger)
+		if ref in ref_dic_tpm:
+			logger.info(f'XpBrew pipeline completed successfully for {ref}!!!')
 			if RICH_AVAILABLE:
-				sys.stdout.write(f"Starting to merge representative TPM file(s)\n")
+				sys.stdout.write(f"XpBrew pipeline completed successfully for {ref}!!!\n")
 				sys.stdout.flush()
-			try:
-				if os.path.exists(repr_tpm_file):#repr_tpm_file and repr_tpm_filtered refer to the same isoform removed TPM file
-					merged_df = merge_expression_tsvs(repr_tpm_file, merge_filtered_repr_tpm,logger,RICH_AVAILABLE)
-					merged_df.to_csv(merged_filtered_repr_tpm_file, sep='\t', index=False)
-					logger.info(f"Merge of currently produced representative (alternative transcripts-free) TPM file and user supplied repr TPM file(s) successful for {ref}: {merged_df.shape[0]} genes x {merged_df.shape[1]} samples")
-					if RICH_AVAILABLE:
-						sys.stdout.write(f"Merge of currently produced representative (alternative transcripts-free) TPM file and user supplied repr TPM file(s) successful for {ref}: {merged_df.shape[0]} genes x {merged_df.shape[1]} samples\n")
-						sys.stdout.flush()
-				else:
-					if len(merge_filtered_repr_tpm) > 1:
-						merged_df = merge_expression_tsvs(merge_filtered_repr_tpm[0],merge_filtered_repr_tpm[1:],logger,RICH_AVAILABLE)
-						merged_df.to_csv(merged_filtered_repr_tpm_file, sep='\t', index=False)
-						logger.warning(f"{ref}: No valid representative (alternative transcripts-free) expression file produced in this run for merge. Merged the other repr expression files input for merge.")
-						if RICH_AVAILABLE:
-							sys.stdout.write(f"{ref}: No valid representative (alternative transcripts-free) expression file produced in this run for merge. Merged the other repr expression files input for merge.\n")
-							sys.stdout.flush()
-						logger.info(f"{ref}: Merge of user supplied repr TPM file(s) successful: {merged_df.shape[0]} genes x {merged_df.shape[1]} samples")
-						if RICH_AVAILABLE:
-							sys.stdout.write(f"{ref}: Merge of user supplied repr TPM file successful: {merged_df.shape[0]} genes x {merged_df.shape[1]} samples\n")
-							sys.stdout.flush()
-					else:
-						logger.error(f"{ref}: No valid representative (alternative transcripts free) expression file produced in this run for merge.")
-						if RICH_AVAILABLE:
-							sys.stdout.write(f"{ref}: No valid representative (alternative transcripts free) expression file produced in this run for merge.\n")
-							sys.stdout.flush()
-				logger.info(f'XpBrew pipeline completed successfully for {ref}!!!')
-				if RICH_AVAILABLE:
-					sys.stdout.write(f"XpBrew pipeline completed successfully for {ref}!!!\n")
-					sys.stdout.flush()
-			except ValueError as e:
-				logger.error(f"Aborting merge for {ref}:\n{e}")
-				if RICH_AVAILABLE:
-					sys.stdout.write(f"Aborting merge for {ref}:\n{e}\n")
-					sys.stdout.flush()
+	if analyse_performance == 'yes':
+		if standalone_merge == 'no' and fresh_run:
+			settings = {"threads": cores, "parallel_prefetch": batch_size, "fetch": fetch,
+						"remove_isoforms": remove_isoforms, "annotation_qc": qc,
+						"busco": 'docker' if busco_path == 'busco_docker' else 'native'}
+			write_performance_file(os.path.join(outdir, f'{orgname}.performance.json'), start_time,
+								   performance_granularity, settings, sra_accessions, failed_accessions_file,
+								   multi_ref_dic, orgname, results_out_folder, results_tmp_folder, logger)
+		else:
+			log_and_print(logger, "Performance file not written: it is only produced for complete runs started in a new output folder, not for resumed runs or --only_merge")
 	if clean_up=='yes':
 		shutil.rmtree(tmpdir)
 
