@@ -18,6 +18,16 @@ XpBrew is a simple Python-based pipeline for fetching RNA-seq reads from SRA and
 
 <h2>📢 News & Updates</h2>
 
+-> **v0.6.0 is out and is the latest stable release!**
+
+-> **v0.6.0 major changes include**:
+
+   -> filtered counts files and isoform removed filtered counts files are also a part of 
+      the main output files from this XpBrew version
+
+   -> Optional performance analysis options to evaluate tool performance have also been added
+      to monitor parameters like runtime,peak memory and size of processed data in-line
+
 -> **v0.5.1 is out and is the latest stable release!**
 
 -> **v0.5.1 major changes include**:
@@ -242,7 +252,8 @@ OPTIONAL:
                                default is yes
 
 --merge_tpms           STR     Full path to config file containing the full paths to the
-                               filtered_tpm, and/or repr_filtered_tpms to be merged
+                               filtered_tpm, and/or repr_filtered_tpms to be merged and the
+                               filtered counts and/or repr filtered counts to be merged
 
                                If multiple references are present, provide the full path
                                to a folder containing the config files per reference
@@ -253,6 +264,8 @@ OPTIONAL:
 
                                First column will have paths to filtered_tpm files one per line;
                                Second column will have paths to filtered_repr_tpm files,
+                               First column will have paths to filtered_counts files one per line;
+                               Second column will have paths to filtered_counts_tpm files,
                                one per line
 
 --only_merge		   STR	   Inserting this flag triggers only tpm and repr tpm file merging
@@ -292,6 +305,10 @@ OPTIONAL:
 
 --clean_up             STR     Clean up the TMP folder after a successful run;
                                default is yes
+
+--analyse_performance  STR     yes or no; write runtime, peak memory, input CDS and SRA
+                               statistics to sample.performance.json in the output folder;
+                               default is no
 
 ```
 ## More details
