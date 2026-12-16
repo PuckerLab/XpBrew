@@ -28,6 +28,9 @@ XpBrew is a simple Python-based pipeline for fetching RNA-seq reads from SRA and
    -> Optional performance analysis options to evaluate tool performance have also been added
       to monitor parameters like runtime,peak memory and size of processed data in-line
 
+	-> The v0.6.0 updates are reflected in the conda install of the tool. The docker image 
+	   is still at v0.5.1. Stay tuned for a new docker release as well!
+
 -> **v0.5.1 is out and is the latest stable release!**
 
 -> **v0.5.1 major changes include**:
