@@ -2439,16 +2439,16 @@ def main(arguments):
 			if RICH_AVAILABLE:
 				sys.stdout.write(f"XpBrew pipeline completed successfully for {ref}!!!\n")
 				sys.stdout.flush()
-	if analyse_performance == 'yes':
-		if standalone_merge == 'no' and fresh_run:
-			settings = {"threads": cores, "parallel_prefetch": batch_size, "fetch": fetch,
-						"remove_isoforms": remove_isoforms, "annotation_qc": qc,
-						"busco": 'docker' if busco_path == 'busco_docker' else 'native'}
-			write_performance_file(os.path.join(outdir, f'{orgname}.performance.json'), start_time,
-								   performance_granularity, settings, sra_accessions, failed_accessions_file,
-								   multi_ref_dic, orgname, results_out_folder, results_tmp_folder, logger)
-		else:
-			log_and_print(logger, "Performance file not written: it is only produced for complete runs started in a new output folder, not for resumed runs or --only_merge")
+		if analyse_performance == 'yes':
+			if standalone_merge == 'no' and fresh_run:
+				settings = {"threads": cores, "parallel_prefetch": batch_size, "fetch": fetch,
+							"remove_isoforms": remove_isoforms, "annotation_qc": qc,
+							"busco": 'docker' if busco_path == 'busco_docker' else 'native'}
+				write_performance_file(os.path.join(folder, f'{orgname}.performance.json'), start_time,
+									   performance_granularity, settings, sra_accessions, failed_accessions_file,
+									   multi_ref_dic, orgname, results_out_folder, results_tmp_folder, logger)
+			else:
+				log_and_print(logger, "Performance file not written: it is only produced for complete runs started in a new output folder, not for resumed runs or --only_merge")
 	if clean_up=='yes':
 		shutil.rmtree(tmpdir)
 
